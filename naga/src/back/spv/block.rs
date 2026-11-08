@@ -3842,10 +3842,12 @@ impl BlockContext<'_> {
                     result,
                 } => {
                     let id = self.gen_id();
-                    self.temp_list.clear();
+                    let mut argument_ids = Vec::with_capacity(arguments.len());
                     for &argument in arguments {
-                        self.temp_list.push(self.cached[argument]);
+                        argument_ids.push(self.buffer_struct_argument(argument, &mut block));
                     }
+                    self.temp_list.clear();
+                    self.temp_list.extend(argument_ids);
 
                     let type_id = match result {
                         Some(expr) => {
@@ -4237,5 +4239,66 @@ impl BlockContext<'_> {
         )?;
 
         Ok(())
+    }
+}
+
+impl BlockContext<'_> {
+    /// The id to pass for call argument `argument`. A struct loaded straight
+    /// from a uniform, storage or immediate buffer is rebuilt member by
+    /// member first (`OpCompositeExtract` each member, `OpCompositeConstruct`),
+    /// nested structs too, as glslang never passes a buffer block's value to
+    /// a function. Kosuno fork: Adreno 830's Vulkan driver (V@0800.80.1)
+    /// reads such an argument's members after the first from wrong offsets,
+    /// though the SPIR-V is valid; any other argument passes as it is.
+    fn buffer_struct_argument(
+        &mut self,
+        argument: Handle<crate::Expression>,
+        block: &mut Block,
+    ) -> Word {
+        let id = self.cached[argument];
+        let crate::Expression::Load { pointer } = self.ir_function.expressions[argument] else {
+            return id;
+        };
+        let from_buffer = match *self.fun_info[pointer].ty.inner_with(&self.ir_module.types) {
+            crate::TypeInner::Pointer { space, .. } => matches!(
+                space,
+                crate::AddressSpace::Uniform
+                    | crate::AddressSpace::Storage { .. }
+                    | crate::AddressSpace::Immediate
+            ),
+            _ => false,
+        };
+        let crate::proc::TypeResolution::Handle(ty) = self.fun_info[argument].ty else {
+            return id;
+        };
+        if !from_buffer || !matches!(self.ir_module.types[ty].inner, crate::TypeInner::Struct { .. }) {
+            return id;
+        }
+        self.rebuild_struct(ty, id, block)
+    }
+
+    /// `value` (of struct type `ty`) rebuilt from its members, nested
+    /// structs rebuilt the same way.
+    fn rebuild_struct(&mut self, ty: Handle<crate::Type>, value: Word, block: &mut Block) -> Word {
+        let crate::TypeInner::Struct { ref members, .. } = self.ir_module.types[ty].inner else {
+            return value;
+        };
+        let member_types: Vec<Handle<crate::Type>> = members.iter().map(|m| m.ty).collect();
+        let mut components = Vec::with_capacity(member_types.len());
+        for (index, member_ty) in member_types.into_iter().enumerate() {
+            let member_type_id = self.get_handle_type_id(member_ty);
+            let member_id = self.gen_id();
+            block.body.push(Instruction::composite_extract(
+                member_type_id,
+                member_id,
+                value,
+                &[index as Word],
+            ));
+            components.push(self.rebuild_struct(member_ty, member_id, block));
+        }
+        let type_id = self.get_handle_type_id(ty);
+        let id = self.gen_id();
+        block.body.push(Instruction::composite_construct(type_id, id, &components));
+        id
     }
 }
