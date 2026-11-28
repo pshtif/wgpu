@@ -672,6 +672,26 @@ impl Device {
         unsafe { device.context.device_as_hal::<A>(device) }
     }
 
+    /// Destroys the buffers and textures that were dropped since the last
+    /// call and that no texture view or bind group still holds, freeing their
+    /// GPU memory. (Kosuno addition.)
+    ///
+    /// The native backends free a dropped resource by themselves once nothing
+    /// uses it. The browser frees one only at its garbage collection, which
+    /// may be long after, unless it is destroyed; and a destroyed resource
+    /// fails every command buffer that uses it and is submitted later. So
+    /// call this where no command encoder is open and every command buffer
+    /// has been submitted: after a frame's last [`Queue::submit`].
+    ///
+    /// A canvas's texture and an externally owned texture are never
+    /// destroyed here.
+    #[cfg(webgpu)]
+    pub fn destroy_dropped(&self) {
+        if let Some(device) = self.inner.as_webgpu_opt() {
+            device.destroy_dropped();
+        }
+    }
+
     /// Destroy this device.
     pub fn destroy(&self) {
         self.inner.destroy()

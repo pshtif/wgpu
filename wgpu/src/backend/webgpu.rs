@@ -118,6 +118,39 @@ impl fmt::Debug for DropGuard {
     }
 }
 
+/// A buffer or texture this backend created, with its GPU memory.
+#[derive(Debug)]
+enum Owned {
+    Buffer(webgpu_sys::GpuBuffer),
+    Texture(webgpu_sys::GpuTexture),
+}
+
+/// A device's buffers and textures that nothing holds any more, not yet
+/// destroyed.
+type Dropped = Rc<RefCell<Vec<Owned>>>;
+
+/// Keeps a created buffer or texture alive, as wgpu-core does on the native
+/// backends: the resource itself holds one, and so does every texture view of
+/// it and every bind group that names it. When the last goes, the handle
+/// waits on its device for [`WebDevice::destroy_dropped`].
+///
+/// The browser frees a handle nothing destroyed only when its garbage
+/// collector reaches it, and that collector weighs the handle's few bytes, not
+/// the GPU memory behind it.
+#[derive(Debug)]
+pub(crate) struct Life {
+    owned: Option<Owned>,
+    dropped: Dropped,
+}
+
+impl Drop for Life {
+    fn drop(&mut self) {
+        if let Some(owned) = self.owned.take() {
+            self.dropped.borrow_mut().push(owned);
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct WebShaderModule {
     module: webgpu_sys::GpuShaderModule,
@@ -1046,6 +1079,7 @@ fn future_request_device(
                     inner: device,
                     ident: crate::cmp::Identifier::create(),
                     error_scope_count: Rc::new(Cell::new(0)),
+                    dropped: Dropped::default(),
                 }
                 .into(),
                 WebQueue {
@@ -1272,6 +1306,8 @@ pub struct WebDevice {
     ident: crate::cmp::Identifier,
     /// Current number of error scopes that have been pushed on the device.
     error_scope_count: Rc<Cell<u32>>,
+    /// Buffers and textures of this device that nothing holds any more.
+    dropped: Dropped,
 }
 
 #[derive(Debug, Clone)]
@@ -1291,6 +1327,8 @@ pub struct WebBindGroupLayout {
 #[derive(Debug, Clone)]
 pub struct WebBindGroup {
     pub(crate) inner: webgpu_sys::GpuBindGroup,
+    /// The buffers and textures the group names.
+    _holds: Rc<[Rc<Life>]>,
     /// Unique identifier for this BindGroup.
     ident: crate::cmp::Identifier,
 }
@@ -1298,6 +1336,8 @@ pub struct WebBindGroup {
 #[derive(Debug, Clone)]
 pub struct WebTextureView {
     pub(crate) inner: webgpu_sys::GpuTextureView,
+    /// The view's texture, when this backend created it.
+    texture: Option<Rc<Life>>,
     /// Unique identifier for this TextureView.
     ident: crate::cmp::Identifier,
 }
@@ -1329,14 +1369,20 @@ pub struct WebBuffer {
     pub(crate) inner: webgpu_sys::GpuBuffer,
     /// The mapped array buffer and mapped range.
     mapping: Rc<RefCell<WebBufferMapState>>,
+    life: Rc<Life>,
     /// Unique identifier for this Buffer.
     ident: crate::cmp::Identifier,
 }
 
 impl WebBuffer {
     /// Creates a new web buffer for the given Javascript object and description.
-    fn new(inner: webgpu_sys::GpuBuffer, desc: &crate::BufferDescriptor<'_>) -> Self {
+    fn new(
+        inner: webgpu_sys::GpuBuffer,
+        life: Rc<Life>,
+        desc: &crate::BufferDescriptor<'_>,
+    ) -> Self {
         Self {
+            life,
             inner,
             mapping: Rc::new(RefCell::new(WebBufferMapState {
                 mapped_buffer: None,
@@ -1391,6 +1437,10 @@ pub struct WebTexture {
     ///   this `WebTexture` is dropped, signalling that wgpu is done with the
     ///   handle.
     drop_guard: Option<Rc<DropGuard>>,
+    /// `Some` for a texture `device.createTexture` made: destroyed once
+    /// nothing holds it. `None` for a canvas's texture, which the browser
+    /// still has to show, and for an externally owned one.
+    life: Option<Rc<Life>>,
     /// Unique identifier for this Texture.
     ident: crate::cmp::Identifier,
 }
@@ -1855,6 +1905,24 @@ impl Drop for WebAdapter {
 }
 
 impl WebDevice {
+    fn life(&self, owned: Owned) -> Rc<Life> {
+        Rc::new(Life {
+            owned: Some(owned),
+            dropped: self.dropped.clone(),
+        })
+    }
+
+    /// Destroys the buffers and textures dropped since the last call. See
+    /// [`crate::Device::destroy_dropped`].
+    pub(crate) fn destroy_dropped(&self) {
+        for owned in self.dropped.take() {
+            match owned {
+                Owned::Buffer(buffer) => buffer.destroy(),
+                Owned::Texture(texture) => texture.destroy(),
+            }
+        }
+    }
+
     /// Wrap a foreign `webgpu_sys::GpuTexture` (e.g. from a canvas `getCurrentTexture()`) as a
     /// dispatch-level `WebTexture` without calling `device.createTexture(...)`.
     ///
@@ -1876,6 +1944,7 @@ impl WebDevice {
         WebTexture {
             inner: texture,
             drop_guard: Some(Rc::new(DropGuard::new(drop_callback))),
+            life: None,
             ident: crate::cmp::Identifier::create(),
         }
         .into()
@@ -2194,6 +2263,7 @@ impl dispatch::DeviceInterface for WebDevice {
         &self,
         desc: &crate::BindGroupDescriptor<'_>,
     ) -> dispatch::DispatchBindGroup {
+        let mut holds = Vec::new();
         let mapped_entries = desc
             .entries
             .iter()
@@ -2204,6 +2274,7 @@ impl dispatch::DeviceInterface for WebDevice {
                     size,
                 }) => {
                     let buffer = buffer.inner.as_webgpu();
+                    holds.push(buffer.life.clone());
                     let mapped_buffer_binding = webgpu_sys::GpuBufferBinding::new(&buffer.inner);
                     mapped_buffer_binding.set_offset_f64(offset as f64);
                     if let Some(s) = size {
@@ -2226,7 +2297,9 @@ impl dispatch::DeviceInterface for WebDevice {
                     panic!("Web backend does not support arrays of samplers")
                 }
                 crate::BindingResource::TextureView(texture_view) => {
-                    let texture_view = &texture_view.inner.as_webgpu().inner;
+                    let texture_view = texture_view.inner.as_webgpu();
+                    holds.extend(texture_view.texture.clone());
+                    let texture_view = &texture_view.inner;
                     webgpu_sys::GpuBindGroupEntry::new_with_gpu_texture_view(
                         binding.binding,
                         texture_view,
@@ -2256,6 +2329,7 @@ impl dispatch::DeviceInterface for WebDevice {
 
         WebBindGroup {
             inner: bind_group,
+            _holds: holds.into(),
             ident: crate::cmp::Identifier::create(),
         }
         .into()
@@ -2458,7 +2532,9 @@ impl dispatch::DeviceInterface for WebDevice {
         if let Some(label) = desc.label {
             mapped_desc.set_label(label);
         }
-        WebBuffer::new(self.inner.create_buffer(&mapped_desc).unwrap(), desc).into()
+        let buffer = self.inner.create_buffer(&mapped_desc).unwrap();
+        let life = self.life(Owned::Buffer(buffer.clone()));
+        WebBuffer::new(buffer, life, desc).into()
     }
 
     fn create_texture(&self, desc: &crate::TextureDescriptor<'_>) -> dispatch::DispatchTexture {
@@ -2486,6 +2562,7 @@ impl dispatch::DeviceInterface for WebDevice {
 
         let texture = self.inner.create_texture(&mapped_desc).unwrap();
         WebTexture {
+            life: Some(self.life(Owned::Texture(texture.clone()))),
             inner: texture,
             drop_guard: None,
             ident: crate::cmp::Identifier::create(),
@@ -3010,6 +3087,7 @@ impl dispatch::TextureInterface for WebTexture {
 
         WebTextureView {
             inner: view,
+            texture: self.life.clone(),
             ident: crate::cmp::Identifier::create(),
         }
         .into()
@@ -4359,6 +4437,7 @@ impl dispatch::SurfaceInterface for WebSurface {
         let web_surface_texture = WebTexture {
             inner: surface_texture,
             drop_guard: None,
+            life: None,
             ident: crate::cmp::Identifier::create(),
         };
 
