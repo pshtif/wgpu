@@ -1153,6 +1153,11 @@ pub enum ShaderModule {
     Intermediate {
         naga_shader: crate::NagaShader,
         runtime_checks: wgt::ShaderRuntimeChecks,
+        /// The SPIR-V written for each entry point, stage, set of constants
+        /// and options it was asked for: pipelines that differ only in
+        /// fixed-function state (blending, depth, culling, targets) share
+        /// it instead of translating the module again (`compile_stage`).
+        spirv: Mutex<FastHashMap<alloc::string::String, Arc<[u32]>>>,
     },
 }
 

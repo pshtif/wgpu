@@ -708,6 +708,7 @@ impl super::Device {
             super::ShaderModule::Intermediate {
                 ref naga_shader,
                 runtime_checks,
+                ref spirv,
             } => {
                 let pipeline_options = naga::back::spv::PipelineOptions {
                     entry_point: stage.entry_point.to_owned(),
@@ -767,21 +768,55 @@ impl super::Device {
                     &self.naga_options
                 };
 
-                let (module, info) = naga::back::pipeline_constants::process_overrides(
-                    &naga_shader.module,
-                    &naga_shader.info,
-                    Some((naga_stage, stage.entry_point)),
-                    stage.constants,
-                )
-                .map_err(|e| {
-                    crate::PipelineError::PipelineConstants(stage_flags, format!("{e}"))
-                })?;
+                // Everything the SPIR-V depends on besides the module: the
+                // entry point and stage, the constants (sorted, by their
+                // bits) and the options this stage changes.
+                let key = {
+                    let mut constants: Vec<(&alloc::string::String, u64)> = stage
+                        .constants
+                        .iter()
+                        .map(|(k, v)| (k, v.to_bits()))
+                        .collect();
+                    constants.sort_unstable();
+                    format!(
+                        "{:?}|{}|{:?}|{:?}|{:?}|{}",
+                        naga_stage,
+                        stage.entry_point,
+                        constants,
+                        runtime_checks,
+                        binding_map,
+                        stage.zero_initialize_workgroup_memory
+                    )
+                };
+                let cached = spirv.lock().get(&key).cloned();
+                let spv = match cached {
+                    Some(spv) => spv,
+                    None => {
+                        let (module, info) = naga::back::pipeline_constants::process_overrides(
+                            &naga_shader.module,
+                            &naga_shader.info,
+                            Some((naga_stage, stage.entry_point)),
+                            stage.constants,
+                        )
+                        .map_err(|e| {
+                            crate::PipelineError::PipelineConstants(stage_flags, format!("{e}"))
+                        })?;
 
-                let spv = {
-                    profiling::scope!("naga::spv::write_vec");
-                    naga::back::spv::write_vec(&module, &info, options, Some(&pipeline_options))
-                }
-                .map_err(|e| crate::PipelineError::Linkage(stage_flags, format!("{e}")))?;
+                        let spv: Arc<[u32]> = {
+                            profiling::scope!("naga::spv::write_vec");
+                            naga::back::spv::write_vec(
+                                &module,
+                                &info,
+                                options,
+                                Some(&pipeline_options),
+                            )
+                        }
+                        .map_err(|e| crate::PipelineError::Linkage(stage_flags, format!("{e}")))?
+                        .into();
+                        spirv.lock().insert(key, spv.clone());
+                        spv
+                    }
+                };
                 self.create_shader_module_impl(&spv, &None)?
             }
         };
@@ -1870,6 +1905,7 @@ impl crate::Device for super::Device {
                 super::ShaderModule::Intermediate {
                     naga_shader,
                     runtime_checks: desc.runtime_checks,
+                    spirv: Default::default(),
                 }
             }
             crate::ShaderInput::Naga(naga_shader) => {
