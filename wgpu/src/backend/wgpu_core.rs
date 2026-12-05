@@ -748,32 +748,71 @@ impl Drop for CoreBufferMappedRange {
 }
 
 crate::cmp::impl_eq_ord_hash_arc_address!(ContextWgpuCore => .0);
-crate::cmp::impl_eq_ord_hash_proxy!(CoreAdapter => .id);
-crate::cmp::impl_eq_ord_hash_proxy!(CoreDevice => .id);
-crate::cmp::impl_eq_ord_hash_proxy!(CoreQueue => .id);
-crate::cmp::impl_eq_ord_hash_proxy!(CoreShaderModule => .id);
-crate::cmp::impl_eq_ord_hash_proxy!(CoreBindGroupLayout => .id);
-crate::cmp::impl_eq_ord_hash_proxy!(CoreBindGroup => .id);
-crate::cmp::impl_eq_ord_hash_proxy!(CoreTextureView => .id);
-crate::cmp::impl_eq_ord_hash_proxy!(CoreSampler => .id);
-crate::cmp::impl_eq_ord_hash_proxy!(CoreBuffer => .id);
-crate::cmp::impl_eq_ord_hash_proxy!(CoreTexture => .id);
-crate::cmp::impl_eq_ord_hash_proxy!(CoreExternalTexture => .id);
-crate::cmp::impl_eq_ord_hash_proxy!(CoreBlas => .id);
-crate::cmp::impl_eq_ord_hash_proxy!(CoreTlas => .id);
-crate::cmp::impl_eq_ord_hash_proxy!(CoreQuerySet => .id);
-crate::cmp::impl_eq_ord_hash_proxy!(CorePipelineLayout => .id);
-crate::cmp::impl_eq_ord_hash_proxy!(CoreRenderPipeline => .id);
-crate::cmp::impl_eq_ord_hash_proxy!(CoreComputePipeline => .id);
-crate::cmp::impl_eq_ord_hash_proxy!(CorePipelineCache => .id);
-crate::cmp::impl_eq_ord_hash_proxy!(CoreCommandEncoder => .id);
-crate::cmp::impl_eq_ord_hash_proxy!(CoreComputePass => .id);
-crate::cmp::impl_eq_ord_hash_proxy!(CoreRenderPass => .id);
-crate::cmp::impl_eq_ord_hash_proxy!(CoreCommandBuffer => .id);
-crate::cmp::impl_eq_ord_hash_proxy!(CoreRenderBundleEncoder => .id);
-crate::cmp::impl_eq_ord_hash_proxy!(CoreRenderBundle => .id);
-crate::cmp::impl_eq_ord_hash_proxy!(CoreSurface => .id);
-crate::cmp::impl_eq_ord_hash_proxy!(CoreSurfaceOutputDetail => .surface_id);
+/// Kosuno: `PartialEq`, `Eq`, `PartialOrd`, `Ord` and `Hash` for a handle by
+/// its instance and its id. Ids are numbered per instance (each `Global`
+/// has its own registries), so two instances' first devices are both
+/// `DeviceId(0,1)`: compared by id alone they were equal, and a check
+/// "is this buffer on that device?" passed across instances, sending one
+/// instance's id to the other ("Cannot get non-existent resource"). The
+/// web backend's handles are unique program-wide (`cmp::Identifier`);
+/// these now are too. Cost: one pointer compare more.
+macro_rules! impl_eq_ord_hash_in_context {
+    ($type:ty => $($access:tt)*) => {
+        impl PartialEq for $type {
+            fn eq(&self, other: &Self) -> bool {
+                Arc::ptr_eq(&self.context.0, &other.context.0) && self $($access)* == other $($access)*
+            }
+        }
+
+        impl Eq for $type {}
+
+        impl PartialOrd for $type {
+            fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+
+        impl Ord for $type {
+            fn cmp(&self, other: &Self) -> core::cmp::Ordering {
+                Arc::as_ptr(&self.context.0).cmp(&Arc::as_ptr(&other.context.0)).then_with(|| self $($access)*.cmp(&other $($access)*))
+            }
+        }
+
+        impl core::hash::Hash for $type {
+            fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+                Arc::as_ptr(&self.context.0).hash(state);
+                self $($access)*.hash(state)
+            }
+        }
+    };
+}
+
+impl_eq_ord_hash_in_context!(CoreAdapter => .id);
+impl_eq_ord_hash_in_context!(CoreDevice => .id);
+impl_eq_ord_hash_in_context!(CoreQueue => .id);
+impl_eq_ord_hash_in_context!(CoreShaderModule => .id);
+impl_eq_ord_hash_in_context!(CoreBindGroupLayout => .id);
+impl_eq_ord_hash_in_context!(CoreBindGroup => .id);
+impl_eq_ord_hash_in_context!(CoreTextureView => .id);
+impl_eq_ord_hash_in_context!(CoreSampler => .id);
+impl_eq_ord_hash_in_context!(CoreBuffer => .id);
+impl_eq_ord_hash_in_context!(CoreTexture => .id);
+impl_eq_ord_hash_in_context!(CoreExternalTexture => .id);
+impl_eq_ord_hash_in_context!(CoreBlas => .id);
+impl_eq_ord_hash_in_context!(CoreTlas => .id);
+impl_eq_ord_hash_in_context!(CoreQuerySet => .id);
+impl_eq_ord_hash_in_context!(CorePipelineLayout => .id);
+impl_eq_ord_hash_in_context!(CoreRenderPipeline => .id);
+impl_eq_ord_hash_in_context!(CoreComputePipeline => .id);
+impl_eq_ord_hash_in_context!(CorePipelineCache => .id);
+impl_eq_ord_hash_in_context!(CoreCommandEncoder => .id);
+impl_eq_ord_hash_in_context!(CoreComputePass => .id);
+impl_eq_ord_hash_in_context!(CoreRenderPass => .id);
+impl_eq_ord_hash_in_context!(CoreCommandBuffer => .id);
+impl_eq_ord_hash_in_context!(CoreRenderBundleEncoder => .id);
+impl_eq_ord_hash_in_context!(CoreRenderBundle => .id);
+impl_eq_ord_hash_in_context!(CoreSurface => .id);
+impl_eq_ord_hash_in_context!(CoreSurfaceOutputDetail => .surface_id);
 crate::cmp::impl_eq_ord_hash_proxy!(CoreQueueWriteBuffer => .mapping.ptr);
 crate::cmp::impl_eq_ord_hash_proxy!(CoreBufferMappedRange => .ptr);
 
